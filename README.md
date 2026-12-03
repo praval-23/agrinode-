@@ -49,6 +49,16 @@ EXPO_PUBLIC_API_TOKEN=
 
 Use the development computer's LAN IPv4 address for Expo Go on a physical Android phone, for example `http://192.168.1.25:3000`. The phone and computer must be on the same network. Start the backend with `npm.cmd run dev --prefix backend`, then start Expo with `npx expo start`.
 
+### Backend CORS
+
+The backend allows `http://localhost:8081` and `http://127.0.0.1:8081` by default outside production. In production, set `CORS_ALLOWED_ORIGINS` in the backend environment to a comma-separated list of exact frontend origins, for example:
+
+```env
+CORS_ALLOWED_ORIGINS=https://app.example.com
+```
+
+Production does not allow all origins or add the local development origins automatically. Origins must be HTTP(S) origins without paths, credentials, query strings, or fragments.
+
 ### Government market prices
 
 The backend market adapter uses the data.gov.in AGMARKNET resource. Configure these variables in the backend environment (Render service variables in production, `backend/.env` locally):
@@ -71,10 +81,35 @@ GOVERNMENT_MARKET_PRICE_UNIT=quintal
 GOVERNMENT_API_LIMIT=100
 GOVERNMENT_API_TIMEOUT_MS=20000
 GOVERNMENT_MARKET_FRESHNESS_DAYS=7
+GOVERNMENT_MARKET_DISCOVERY_PAGE_SIZE=1000
 MARKET_DATA_FALLBACK_ENABLED=false
 ```
 
-The adapter requests one record to read the filtered total, then a bounded candidate page near the dataset tail. It sorts and deduplicates those candidates by reporting date, but the upstream pagination is not chronological, so global newest-record retrieval is not guaranteed. District data older than the freshness window is replaced by statewide results when available. Any enabled mock fallback is labeled as demo data, never government data. For strict production behavior, set `MARKET_DATA_FALLBACK_ENABLED=false`.
+The feed supports exact `Arrival_Date` filters in `DD/MM/YYYY` format and `sort[Arrival_Date]=desc`; live requests confirmed date-descending results. Date range operators such as `gte` are not supported. The `GET /api/market/prices` endpoint requests a bounded first page sorted by arrival date, never calculates a tail offset, and does not claim that a bounded page covers the full history. District data older than the freshness window is replaced by statewide results when available. Any enabled mock fallback on this legacy endpoint is labeled as demo data, never government data. For strict production behavior, set `MARKET_DATA_FALLBACK_ENABLED=false`.
+
+The Market discovery screen uses these government-only endpoints:
+
+```text
+GET /api/market/discovery?scope=state&state=Karnataka&offset=0&limit=100
+GET /api/market/records?scope=state&state=Karnataka&commodity=Tomato&offset=0&limit=50
+```
+
+Discovery scans one date-descending first page per state, without a district filter or offsets beyond zero. State-level and All-India results are partial recent samples; they do not represent complete historical commodity catalogs. All-India discovery starts with Karnataka and Telangana, then queries the remaining Indian states and union territories in a bounded background sweep. The sweep has at most one 1,000-row page per state, two concurrent requests, and a 250 ms minimum spacing between starts; failed states are reported and retried after a cooldown. Exact commodity lookup uses the upstream commodity filter and a recent first page, independent of the sampled catalog. Identical in-flight scans are coalesced and successful snapshots are cached in process memory for 15 minutes. The cache is not persistent across process restarts; persistent synchronization requires an approved database change.
+
+The manual Karnataka V4 pilot uses one exact `State + Arrival_Date` request at offset zero, with a 1,000-row limit, for each reporting date. It commits a date only when the reported total matches the complete response, all rows normalize to the requested Karnataka date, and source identities are unambiguous. Dates above the single-request limit, truncated or malformed responses, out-of-scope records, and source-key collisions remain unresolved; the worker does not fall back to unstable offset pagination or advance that date's cursor. The summary distinguishes received, normalized, unique, repeated, rejected, and successful upsert-operation counts; inserted versus updated counts remain unavailable. This verifies consistency with the API's reported total, not independent completeness of the upstream dataset.
+
+### Historical market replay (temporary Supabase project only)
+
+Migration 003 adds a replay-only cursor namespace and fenced RPCs without changing migration 002 or `state:karnataka`. It is draft SQL: do not apply it or run a replay until separately approved. The database functions cannot independently identify the Supabase project, so verify the SQL editor is connected to project `bnpmvhlbvvughfbpeeuj`; never apply this migration to production project `rheacskuxmrxcoxvycmf`. After approved application, run `backend/src/db/003_market_historical_replay_validation.sql` before initializing a replay. Its rollback refuses to remove any replay metadata, cursor, or run history.
+
+The CLI accepts an explicit inclusive range of up to seven completed dates and a UUID replay identifier. Dry-run is the default and does not initialize a cursor; it still reads the temporary database and makes government API requests. A write requires `--write`, uses a separate `test:market-replay:<uuid>` key, and never resets an existing cursor. Reuse an identifier only to resume its same incomplete range; use a new UUID for a separate replay:
+
+```powershell
+cd backend
+npx tsx scripts/sync-market-pilot.ts --target-project bnpmvhlbvvughfbpeeuj --historical-replay --replay-id <new-uuid> --start-date 2026-11-18 --through-date 2026-11-24
+```
+
+Only after separate approval, append `--write` to the command. The CLI rejects a production project reference or a `SUPABASE_URL` that does not match the temporary project. A replay fetches the government source again; independent fetches can differ, so they are suitable for source reconciliation but do not alone prove identical-input idempotency. Offline tests replay the same normalized inputs twice against a mock database; a fixture-backed Supabase write test remains unimplemented and must be designed and approved separately.
 
 Run the backend checks from the repository root:
 
@@ -89,7 +124,7 @@ To safely check the configured upstream connection from Render Shell, run:
 npx tsx backend/diag-market-diagnostics.mts
 ```
 
-The diagnostic reports provider/resource configuration, HTTP status, response time, record count, reporting dates, and whether returned rows match the expected government fields. It never prints the API key. A tail-page result is evidence of a government response, not proof that it is globally newest.
+The diagnostic reports provider/resource configuration, HTTP status, response time, record count, reporting dates, and whether returned rows match the expected government fields. It never prints the API key. Discovery uses a bounded first page sorted by arrival date; it reports partial recent samples rather than claiming historical completeness.
 
 To check the screen on a phone, set `EXPO_PUBLIC_API_URL` in the root `.env.local` to the backend's reachable URL (`http://<computer-LAN-IP>:3000` for a phone on the same Wi-Fi, or the Render HTTPS URL), start the backend, then run `npx expo start` and scan the QR code with Expo Go. Open Farmer → Market. Government cards show the actual market, district/state, reporting date, freshness, and source; mock fallback cards are explicitly labeled. A ₹/kg amount appears only when the backend price unit is verified and configured.
 

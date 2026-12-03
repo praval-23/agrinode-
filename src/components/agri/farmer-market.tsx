@@ -384,7 +384,7 @@ export function MarketDetail() {
             <Detail label="State" value={item.state} />
             <Detail label="Source" value={item.source === "Mock" ? "Demo data (not government data)" : "AGMARKNET government data"} />
             <Detail label="Raw modal price" value={`${formatINR(item.sourcePrice)} / ${item.sourceUnit ?? "unit unverified"}`} />
-            {item.source === "Agmarknet" ? <Detail label="Date coverage" value="Bounded tail-page candidates; globally newest is not guaranteed" /> : null}
+            {item.source === "Agmarknet" ? <Detail label="Date coverage" value="Recent date-sorted page; full historical coverage is not searched" /> : null}
             <Detail label="Last updated" value={item.lastUpdated} />
           </View>
           {item.source === "Mock" ? <View style={s.demoNote}>

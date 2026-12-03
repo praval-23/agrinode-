@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import { afterEach, test } from 'node:test';
 import { env } from '../src/config/env';
 import {
-  calculateTailOffset,
   clearGovernmentMarketCache,
   GovernmentMarketDataError,
   GovernmentMarketDataProvider,
@@ -14,6 +13,7 @@ const originalFetch = globalThis.fetch;
 const originalApiKey = env.government.apiKey;
 const originalPriceUnit = env.government.priceUnit;
 const originalLimit = env.government.limit;
+const originalDiscoveryPageSize = env.government.discoveryPageSize;
 const provider = new GovernmentMarketDataProvider();
 
 afterEach(() => {
@@ -21,6 +21,7 @@ afterEach(() => {
   env.government.apiKey = originalApiKey;
   env.government.priceUnit = originalPriceUnit;
   env.government.limit = originalLimit;
+  env.government.discoveryPageSize = originalDiscoveryPageSize;
   clearGovernmentMarketCache();
 });
 
@@ -69,15 +70,93 @@ test('builds encoded resource requests with capitalized filters and optional fie
   const stateUrl = new URL(buildGovernmentRequestUrl({ state: 'Karnataka' }, 'state'));
   assert.equal(stateUrl.searchParams.get('filters[District]'), null);
   assert.equal(stateUrl.searchParams.get('filters[Commodity]'), null);
+  assert.throws(
+    () => buildGovernmentRequestUrl({ state: 'Karnataka' }, 'state', 5, 10_000_001),
+    /result window/,
+  );
 });
 
-test('calculates a bounded tail offset and sorts and deduplicates by reporting date', async () => {
+test('uses exact pilot date filters, supports 1000-row pages, and conservatively paces requests', async () => {
   useApiKey();
+  const requestedUrls: string[] = [];
+  globalThis.fetch = async (input) => {
+    requestedUrls.push(String(input));
+    return response([], 0);
+  };
+
+  const startedAt = Date.now();
+  await provider.getExactDatePage('21/11/2026', 0, 1_000);
+  await provider.getExactDatePage('22/11/2026', 0, 1_000);
+
+  assert.ok(Date.now() - startedAt >= 900);
+  assert.equal(requestedUrls.length, 2);
+  for (const requestedUrl of requestedUrls) {
+    const url = new URL(requestedUrl);
+    assert.equal(url.searchParams.get('filters[State]'), 'Karnataka');
+    assert.ok(['21/11/2026', '22/11/2026'].includes(url.searchParams.get('filters[Arrival_Date]') ?? ''));
+    assert.equal(url.searchParams.get('sort[Arrival_Date]'), 'desc');
+    assert.equal(url.searchParams.get('limit'), '1000');
+    assert.equal(url.searchParams.get('offset'), '0');
+  }
+  await assert.rejects(provider.getExactDatePage('21/11/2026', 0, 1_001), /limit/i);
+});
+
+test('rejects missing and malformed government source totals', async () => {
+  useApiKey();
+  for (const payload of [
+    { records: [] },
+    { total: 'not-a-number', records: [] },
+  ]) {
+    clearGovernmentMarketCache();
+    globalThis.fetch = async () => new Response(JSON.stringify(payload), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+    await assert.rejects(
+      provider.getExactDatePage('21/11/2026', 0, 1_000),
+      (error: unknown) => error instanceof GovernmentMarketDataError
+        && error.kind === 'invalid_response'
+        && /invalid total/i.test(error.message),
+    );
+  }
+});
+
+test('parses numeric and HTTP-date Retry-After headers without an arbitrary cap', async () => {
+  useApiKey();
+  globalThis.fetch = async () => new Response('', {
+    status: 429,
+    headers: { 'retry-after': '120' },
+  });
+  await assert.rejects(
+    provider.getExactDatePage('21/11/2026', 0, 500),
+    (error: unknown) => error instanceof GovernmentMarketDataError
+      && error.kind === 'rate_limit'
+      && error.retryAfterMs === 120_000,
+  );
+
+  clearGovernmentMarketCache();
+  const retryAt = new Date(Date.now() + 5_000).toUTCString();
+  globalThis.fetch = async () => new Response('', {
+    status: 429,
+    headers: { 'retry-after': retryAt },
+  });
+  await assert.rejects(
+    provider.getExactDatePage('21/11/2026', 0, 500),
+    (error: unknown) => error instanceof GovernmentMarketDataError
+      && error.kind === 'rate_limit'
+      && error.retryAfterMs !== null
+      && error.retryAfterMs > 0
+      && error.retryAfterMs <= 5_000,
+  );
+});
+
+test('fetches a recent-first page and sorts and deduplicates by reporting date', async () => {
+  useApiKey();
+  env.government.limit = 5;
   env.government.priceUnit = 'quintal';
   const requestedUrls: string[] = [];
   globalThis.fetch = async (input) => {
     requestedUrls.push(String(input));
-    if (requestedUrls.length === 1) return response([], 500);
     return response([
       governmentRecord({ Arrival_Date: '20/11/2026', Modal_Price: 1400 }),
       governmentRecord({ Arrival_Date: '21/11/2026', Modal_Price: '1250' }),
@@ -86,11 +165,11 @@ test('calculates a bounded tail offset and sorts and deduplicates by reporting d
     ], 500);
   };
 
-  assert.equal(calculateTailOffset(73_693, 5), 73_688);
   const records = await provider.getPrices({ state: 'Karnataka', commodity: 'Tomato' }, { scope: 'state' });
-  assert.equal(requestedUrls.length, 2);
-  assert.equal(new URL(requestedUrls[0]).searchParams.get('limit'), '1');
-  assert.equal(new URL(requestedUrls[1]).searchParams.get('offset'), String(env.government.limit ? 500 - env.government.limit : 0));
+  assert.equal(requestedUrls.length, 1);
+  assert.equal(new URL(requestedUrls[0]).searchParams.get('limit'), '5');
+  assert.equal(new URL(requestedUrls[0]).searchParams.get('offset'), '0');
+  assert.equal(new URL(requestedUrls[0]).searchParams.get('sort[Arrival_Date]'), 'desc');
   assert.deepEqual(records.map((record) => record.date), ['21/11/2026', '20/11/2026', '07/11/2026']);
   assert.equal(records[0].normalizedPricePerKg, 12.5);
   assert.equal(records[0].minPricePerKg, 10);
@@ -99,21 +178,35 @@ test('calculates a bounded tail offset and sorts and deduplicates by reporting d
   assert.equal(records[0].sourceUnit, 'quintal');
 });
 
-test('recalculates the tail offset when total changes between probe and data requests', async () => {
+test('preserves same-dimension price variants with stable record fingerprints', async () => {
   useApiKey();
-  const requestedOffsets: string[] = [];
+  globalThis.fetch = async () => response([
+    governmentRecord(),
+    governmentRecord(),
+    governmentRecord({ Modal_Price: '1300' }),
+  ], 3);
+
+  const records = await provider.getPrices({ state: 'Karnataka' }, { scope: 'state' });
+
+  assert.equal(records.length, 2);
+  assert.notEqual(records[0].id, records[1].id);
+  assert.equal(records[0].observationKey, records[1].observationKey);
+  assert.deepEqual(records.map((record) => record.modalPrice).sort((left, right) => left - right), [1250, 1300]);
+});
+
+test('retrieves recent prices without offsetting to an assumed chronological tail', async () => {
+  useApiKey();
+  let requestedUrl = '';
   globalThis.fetch = async (input) => {
-    const url = new URL(String(input));
-    requestedOffsets.push(url.searchParams.get('offset') ?? '');
-    if (requestedOffsets.length === 1) return response([], 500);
-    if (requestedOffsets.length === 2) return response([governmentRecord()], 700);
-    return response([governmentRecord({ Arrival_Date: '20/11/2026' })], 700);
+    requestedUrl = String(input);
+    return response([governmentRecord({ Arrival_Date: '24/11/2026' })], 700);
   };
 
-  await provider.getPrices({ state: 'Karnataka', commodity: 'Tomato' }, { scope: 'state' });
-  assert.equal(requestedOffsets[0], '0');
-  assert.equal(requestedOffsets[1], String(500 - env.government.limit));
-  assert.equal(requestedOffsets[2], String(700 - env.government.limit));
+  const [record] = await provider.getPrices({ state: 'Karnataka', commodity: 'Tomato' }, { scope: 'state' });
+  const url = new URL(requestedUrl);
+  assert.equal(url.searchParams.get('offset'), '0');
+  assert.equal(url.searchParams.get('sort[Arrival_Date]'), 'desc');
+  assert.equal(record.date, '24/11/2026');
 });
 
 test('does not convert prices to per-kilogram until the source unit is configured or returned', async () => {
@@ -256,6 +349,141 @@ test('logs the number of records rejected during normalization', async () => {
   assert.equal(details.rejectedDuringNormalization, 1);
 });
 
+test('discovers statewide commodities from one recent-sorted page and coalesces scans', async () => {
+  useApiKey();
+  env.government.discoveryPageSize = 2;
+  const requestedUrls: string[] = [];
+  globalThis.fetch = async (input) => {
+    const url = new URL(String(input));
+    requestedUrls.push(url.toString());
+    assert.equal(url.searchParams.get('filters[State]'), 'Karnataka');
+    assert.equal(url.searchParams.get('filters[District]'), null);
+    assert.equal(url.searchParams.get('offset'), '0');
+    assert.equal(url.searchParams.get('sort[Arrival_Date]'), 'desc');
+    return response([governmentRecord(), governmentRecord({ Commodity: 'Onion' })], 3);
+  };
+
+  const query = { state: 'Karnataka', offset: 0, limit: 50 };
+  const [first, concurrent] = await Promise.all([
+    provider.discoverCommodities(query),
+    provider.discoverCommodities(query),
+  ]);
+  assert.equal(requestedUrls.length, 1);
+  assert.equal(first.discovery.complete, false);
+  assert.equal(first.discovery.pagesFetched, 1);
+  assert.equal(first.discovery.strategy, 'recent_date_sorted_page');
+  assert.deepEqual(new Set(first.commodities.map((item) => item.commodity)), new Set(['Tomato', 'Onion']));
+  assert.deepEqual(concurrent.commodities.map((item) => item.commodity), first.commodities.map((item) => item.commodity));
+  assert.ok(first.discovery.cacheAgeMs >= 0);
+});
+
+test('never samples distributed or high offsets during commodity discovery', async () => {
+  useApiKey();
+  env.government.discoveryPageSize = 2;
+  const requestedUrls: string[] = [];
+  globalThis.fetch = async (input) => {
+    const url = new URL(String(input));
+    requestedUrls.push(url.toString());
+    return response([
+      governmentRecord({ Commodity: 'Tomato' }),
+      governmentRecord({ Commodity: 'Onion' }),
+    ], 20);
+  };
+
+  const result = await provider.discoverCommodities({ state: 'Karnataka', offset: 0, limit: 50 });
+  assert.equal(requestedUrls.length, 1);
+  assert.equal(new URL(requestedUrls[0]).searchParams.get('offset'), '0');
+  assert.equal(new URL(requestedUrls[0]).searchParams.get('sort[Arrival_Date]'), 'desc');
+  assert.equal(result.discovery.complete, false);
+  assert.equal(result.discovery.strategy, 'recent_date_sorted_page');
+  assert.equal(result.discovery.partialReason, 'recent_page_budget_reached');
+});
+
+test('does not cache failed discovery requests so a retry can recover', async () => {
+  useApiKey();
+  let calls = 0;
+  let failOnce = true;
+  globalThis.fetch = async () => {
+    calls += 1;
+    if (failOnce) {
+      failOnce = false;
+      throw Object.assign(new Error('temporary connection failure'), { code: 'ECONNRESET' });
+    }
+    return response([governmentRecord(), governmentRecord({ Commodity: 'Onion' })], 4);
+  };
+
+  await assert.rejects(() => provider.discoverCommodities({ state: 'Andhra Pradesh', offset: 0, limit: 50 }));
+  const retry = await provider.discoverCommodities({ state: 'Andhra Pradesh', offset: 0, limit: 50 });
+
+  assert.equal(retry.discovery.complete, false);
+  assert.equal(retry.discovery.pageErrors, 0);
+  assert.equal(calls, 2);
+});
+
+test('marks short upstream pages as incomplete discovery', async () => {
+  useApiKey();
+  env.government.discoveryPageSize = 2;
+  globalThis.fetch = async () => response([governmentRecord()], 3);
+
+  const result = await provider.discoverCommodities({ state: 'Kerala', offset: 0, limit: 50 });
+
+  assert.equal(result.discovery.complete, false);
+  assert.equal(result.discovery.partialReason, 'upstream_incomplete_page');
+});
+
+test('keeps Potato distinct from Sweet Potato during commodity search', async () => {
+  useApiKey();
+  globalThis.fetch = async () => response([
+    governmentRecord({ Commodity: 'Sweet Potato' }),
+    governmentRecord({ Commodity: 'Potato' }),
+  ], 2);
+
+  const result = await provider.discoverCommodities({
+    state: 'Karnataka',
+    search: 'potato',
+    offset: 0,
+    limit: 50,
+  });
+
+  assert.deepEqual(result.commodities.map((item) => item.commodity), ['Potato']);
+});
+
+test('supports explicit exact commodity lookup beyond the cached state page', async () => {
+  useApiKey();
+  let requestedUrl = '';
+  globalThis.fetch = async (input) => {
+    requestedUrl = String(input);
+    return response([governmentRecord({ Commodity: 'Potato' })], 10_000);
+  };
+
+  const result = await provider.discoverCommodities({
+    state: 'Karnataka',
+    search: 'potato',
+    exactLookup: true,
+    offset: 0,
+    limit: 50,
+  });
+
+  const url = new URL(requestedUrl);
+  assert.equal(url.searchParams.get('filters[Commodity]'), 'Potato');
+  assert.equal(url.searchParams.get('filters[State]'), 'Karnataka');
+  assert.equal(url.searchParams.get('offset'), '0');
+  assert.equal(url.searchParams.get('sort[Arrival_Date]'), 'desc');
+  assert.deepEqual(result.commodities.map((item) => item.commodity), ['Potato']);
+  assert.equal(result.discovery.strategy, 'exact_commodity_lookup');
+  assert.equal(result.discovery.complete, false);
+});
+
+test('rejects discovery when every scanned government record fails normalization', async () => {
+  useApiKey();
+  globalThis.fetch = async () => response([governmentRecord({ Modal_Price: '-1' })], 1);
+
+  await assert.rejects(
+    () => provider.discoverCommodities({ state: 'Goa', offset: 0, limit: 50 }),
+    (error: unknown) => error instanceof GovernmentMarketDataError && error.kind === 'invalid_response',
+  );
+});
+
 test('shares concurrent upstream requests and maps historical Bangalore districts for matching', async () => {
   useApiKey();
   let callCount = 0;
@@ -268,7 +496,7 @@ test('shares concurrent upstream requests and maps historical Bangalore district
     provider.getPrices({ state: 'Karnataka', district: 'Bengaluru Urban' }, { scope: 'district' }),
     provider.getPrices({ state: 'Karnataka', district: 'Bengaluru Urban' }, { scope: 'district' }),
   ]);
-  assert.equal(callCount, 2);
+  assert.equal(callCount, 1);
   assert.equal(left[0].district, 'Bangalore');
   assert.equal(left[0].district, right[0].district);
 });

@@ -1,10 +1,11 @@
-import { Router } from 'express';
+import { Router, type Request, type Response } from 'express';
 import { env } from '../config/env';
 import { getMarketLocation } from '../data/marketLocations';
 import {
   GovernmentMarketDataError,
   GovernmentMarketDataProvider,
   governmentDiagnosticError,
+  type MarketRecordSort,
   sanitizeGovernmentDiagnosticText,
 } from '../services/governmentMarketDataProvider';
 import { MockMarketDataProvider } from '../services/marketDataProvider';
@@ -17,7 +18,7 @@ const mockProvider = new MockMarketDataProvider();
 const governmentProvider = new GovernmentMarketDataProvider();
 const governmentDataQuality = {
   latestGuaranteed: false,
-  retrieval: 'bounded-tail-page-heuristic',
+  retrieval: 'arrival-date-descending-first-page',
   freshnessWindowDays: env.government.freshnessDays,
 };
 
@@ -85,6 +86,58 @@ function logGovernmentRouteFailure(
   });
 }
 
+function pageParameters(request: Request, response: Response, maxLimit = 100) {
+  const limit = typeof request.query.limit === 'string' ? Number(request.query.limit) : 50;
+  const offset = typeof request.query.offset === 'string' ? Number(request.query.offset) : 0;
+  if (!Number.isInteger(limit) || limit < 1 || limit > maxLimit) {
+    response.status(400).json({ error: `limit must be an integer between 1 and ${maxLimit}` });
+    return undefined;
+  }
+  if (!Number.isSafeInteger(offset) || offset < 0 || offset > 10_000_000) {
+    response.status(400).json({ error: 'offset must be a non-negative integer no greater than 10000000' });
+    return undefined;
+  }
+  return { limit, offset };
+}
+
+function requestedMarketScope(request: Request, response: Response) {
+  const scope = typeof request.query.scope === 'string' ? request.query.scope : 'state';
+  if (scope !== 'nearby' && scope !== 'state' && scope !== 'india') {
+    response.status(400).json({ error: 'scope must be nearby, state, or india' });
+    return undefined;
+  }
+  const state = typeof request.query.state === 'string' ? request.query.state.trim() : '';
+  if (scope !== 'india' && !state) {
+    response.status(400).json({ error: 'state is required for nearby and state market scopes' });
+    return undefined;
+  }
+  if (state.length > 100) {
+    response.status(400).json({ error: 'state must be at most 100 characters' });
+    return undefined;
+  }
+  return { scope, state: scope === 'india' ? undefined : state };
+}
+
+function optionalCoordinate(value: unknown): number | undefined {
+  if (typeof value !== 'string' || !value.trim()) return undefined;
+  const coordinate = Number(value);
+  return Number.isFinite(coordinate) ? coordinate : undefined;
+}
+
+function marketDataUnavailable(response: Response, error?: unknown) {
+  const errorClass = error instanceof GovernmentMarketDataError ? error.kind : 'request';
+  response.setHeader('X-Market-Data-Source', 'unavailable');
+  response.setHeader('X-Market-Data-Fallback', 'false');
+  response.status(503).json({
+    source: 'unavailable',
+    fallback: false,
+    availability: 'unavailable',
+    error: 'Government market data is temporarily unavailable.',
+    message: 'Government market data is temporarily unavailable.',
+    errorClass,
+  });
+}
+
 /** Records whose state must match before they may be shown for a state-scoped request. */
 function stateScopeMatches(record: { state: string }, state?: string) {
   return !state || record.state.trim().toLowerCase() === state.trim().toLowerCase();
@@ -104,6 +157,115 @@ function isFreshRecord(record: MarketPrice): boolean {
   const ageDays = Math.floor((today - arrival) / 86_400_000);
   return ageDays >= 0 && ageDays <= env.government.freshnessDays;
 }
+
+marketRouter.get('/discovery', async (request, response) => {
+  const page = pageParameters(request, response, 500);
+  if (!page) return;
+  const requestedScope = requestedMarketScope(request, response);
+  if (!requestedScope) return;
+  const search = typeof request.query.search === 'string' ? request.query.search.trim() : '';
+  const exactLookup = request.query.exactLookup === 'true';
+  if (search.length > 120) {
+    response.status(400).json({ error: 'search must be at most 120 characters' });
+    return;
+  }
+  const state = requestedScope.state;
+  if (env.marketDataProvider !== 'government') {
+    marketDataUnavailable(response);
+    return;
+  }
+
+  try {
+    const result = await governmentProvider.discoverCommodities({
+      state,
+      search,
+      exactLookup,
+      offset: page.offset,
+      limit: page.limit,
+      location: {
+        city: typeof request.query.city === 'string' ? request.query.city.trim() : undefined,
+        district: typeof request.query.district === 'string' ? request.query.district.trim() : undefined,
+        latitude: optionalCoordinate(request.query.latitude),
+        longitude: optionalCoordinate(request.query.longitude),
+      },
+    });
+    response.setHeader('X-Market-Data-Source', 'government');
+    response.setHeader('X-Market-Data-Fallback', 'false');
+    response.json({ source: 'government', fallback: false, scope: requestedScope.scope, state: state ?? null, ...result });
+  } catch (error) {
+    logGovernmentRouteFailure('market_discovery_failed', { State: state, Search: search }, error, {
+      scope: requestedScope.scope,
+      offset: page.offset,
+      limit: page.limit,
+    });
+    marketDataUnavailable(response, error);
+  }
+});
+
+marketRouter.get('/records', async (request, response) => {
+  const page = pageParameters(request, response);
+  if (!page) return;
+  const requestedScope = requestedMarketScope(request, response);
+  if (!requestedScope) return;
+  const commodity = typeof request.query.commodity === 'string' ? request.query.commodity.trim() : '';
+  if (!commodity || commodity.length > 100) {
+    response.status(400).json({ error: 'commodity is required and must be at most 100 characters' });
+    return;
+  }
+  const sortValue = typeof request.query.sort === 'string' ? request.query.sort : 'latest';
+  if (sortValue !== 'nearest' && sortValue !== 'latest' && sortValue !== 'highest' && sortValue !== 'lowest') {
+    response.status(400).json({ error: 'sort must be nearest, latest, highest, or lowest' });
+    return;
+  }
+  const recordSort: MarketRecordSort = sortValue;
+  const search = typeof request.query.search === 'string' ? request.query.search.trim() : undefined;
+  const market = typeof request.query.market === 'string' ? request.query.market.trim() : undefined;
+  const district = typeof request.query.district === 'string' ? request.query.district.trim() : undefined;
+  const districtHint = typeof request.query.districtHint === 'string' ? request.query.districtHint.trim() : undefined;
+  const variety = typeof request.query.variety === 'string' ? request.query.variety.trim() : undefined;
+  if ([search, market, district, districtHint, variety].some((value) => (value?.length ?? 0) > 120)) {
+    response.status(400).json({ error: 'search and market filters must be at most 120 characters' });
+    return;
+  }
+  if (env.marketDataProvider !== 'government') {
+    marketDataUnavailable(response);
+    return;
+  }
+
+  try {
+    const result = await governmentProvider.getCommodityRecords({
+      state: requestedScope.state,
+      commodity,
+      search,
+      market,
+      district,
+      variety,
+      sort: recordSort,
+      offset: page.offset,
+      limit: page.limit,
+      location: {
+        city: typeof request.query.city === 'string' ? request.query.city.trim() : undefined,
+        district: districtHint,
+        latitude: optionalCoordinate(request.query.latitude),
+        longitude: optionalCoordinate(request.query.longitude),
+      },
+    });
+    response.setHeader('X-Market-Data-Source', 'government');
+    response.setHeader('X-Market-Data-Fallback', 'false');
+    response.json({ source: 'government', fallback: false, scope: requestedScope.scope, state: requestedScope.state ?? null, commodity, ...result });
+  } catch (error) {
+    logGovernmentRouteFailure('market_record_discovery_failed', {
+      State: requestedScope.state,
+      Commodity: commodity,
+      Search: search,
+      Market: market,
+      District: district,
+      DistrictHint: districtHint,
+      Variety: variety,
+    }, error, { scope: requestedScope.scope, offset: page.offset, limit: page.limit, sort: sortValue });
+    marketDataUnavailable(response, error);
+  }
+});
 
 marketRouter.get('/prices', async (request, response, next) => {
   try {

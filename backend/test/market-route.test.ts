@@ -8,6 +8,9 @@ import { clearGovernmentMarketCache } from '../src/services/governmentMarketData
 
 const originalFetch = globalThis.fetch;
 const originalFallbackEnabled = env.marketDataFallbackEnabled;
+const originalMarketDataProvider = env.marketDataProvider;
+const originalApiKey = env.government.apiKey;
+const originalDiscoveryPageSize = env.government.discoveryPageSize;
 let server: Server;
 let baseUrl = '';
 
@@ -31,6 +34,9 @@ after(async () => {
 afterEach(() => {
   globalThis.fetch = originalFetch;
   env.marketDataFallbackEnabled = originalFallbackEnabled;
+  env.marketDataProvider = originalMarketDataProvider;
+  env.government.apiKey = originalApiKey;
+  env.government.discoveryPageSize = originalDiscoveryPageSize;
   clearGovernmentMarketCache();
 });
 
@@ -92,7 +98,7 @@ function header(headers: Record<string, string | string[] | undefined>, name: st
 
 test('uses recent district government records without state retry', async () => {
   const requestedUrls: string[] = [];
-  mockGovernmentApi([governmentResponse([], 1), governmentResponse([governmentRecord()], 1)], requestedUrls);
+  mockGovernmentApi([governmentResponse([governmentRecord()], 1)], requestedUrls);
 
   const result = await request();
 
@@ -106,10 +112,11 @@ test('uses recent district government records without state retry', async () => 
   assert.equal(result.body.records[0].locationScope, 'district');
   assert.equal(result.body.records[0].source, 'Agmarknet');
   assert.equal(result.body.dataQuality?.latestGuaranteed, false);
+  assert.equal(result.body.dataQuality?.retrieval, 'arrival-date-descending-first-page');
   assert.equal(new URL(requestedUrls[0]).searchParams.get('filters[District]'), 'Bangalore');
   assert.equal(new URL(requestedUrls[0]).searchParams.get('filters[State]'), 'Karnataka');
-  assert.equal(new URL(requestedUrls[1]).searchParams.get('filters[District]'), 'Bangalore');
-  assert.equal(requestedUrls.length, 2);
+  assert.equal(new URL(requestedUrls[0]).searchParams.get('sort[Arrival_Date]'), 'desc');
+  assert.equal(requestedUrls.length, 1);
 });
 
 test('returns JSON for unmatched market endpoints', async () => {
@@ -124,7 +131,6 @@ test('retries state scope when district has no records', async () => {
   const requestedUrls: string[] = [];
   mockGovernmentApi([
     governmentResponse([], 0),
-    governmentResponse([], 1),
     governmentResponse([governmentRecord({ District: 'Mysuru', Market: 'Mysuru APMC', Commodity: 'Onion' })], 1),
   ], requestedUrls);
 
@@ -148,7 +154,6 @@ test('does not use mock data when state retry returns government records', async
   const requestedUrls: string[] = [];
   mockGovernmentApi([
     governmentResponse([], 0),
-    governmentResponse([], 1),
     governmentResponse([governmentRecord({ Commodity: 'Onion', District: 'Mysuru' })], 1),
   ], requestedUrls);
 
@@ -216,12 +221,10 @@ test('reports an empty government dataset as unavailable when mock fallback is d
     && (entry[1] as Record<string, unknown>).reason === 'no_location_records_matched_and_mock_fallback_is_disabled'), true);
 });
 
-test('uses state records when district candidates are stale and reports the bounded-tail limitation', async () => {
+test('uses state records when recent district candidates are stale', async () => {
   const requestedUrls: string[] = [];
   mockGovernmentApi([
-    governmentResponse([], 1),
     governmentResponse([governmentRecord({ Arrival_Date: '01/09/2026' })], 1),
-    governmentResponse([], 1),
     governmentResponse([governmentRecord({ District: 'Kolar', Market: 'Kolar APMC' })], 1),
   ], requestedUrls);
 
@@ -230,5 +233,65 @@ test('uses state records when district candidates are stale and reports the boun
   assert.equal(result.body.source, 'government');
   assert.equal(result.body.locationScope, 'state');
   assert.equal(result.body.records[0].source, 'Agmarknet');
-  assert.equal(new URL(requestedUrls[2]).searchParams.get('filters[District]'), null);
+  assert.equal(new URL(requestedUrls[1]).searchParams.get('filters[District]'), null);
+});
+
+test('discovers statewide commodities through a bounded recent-page endpoint', async () => {
+  const requestedUrls: string[] = [];
+  env.marketDataProvider = 'government';
+  env.government.apiKey = 'test-market-key';
+  env.government.discoveryPageSize = 2;
+  mockGovernmentApi([
+    governmentResponse([governmentRecord(), governmentRecord({ Commodity: 'Onion' })], 3),
+  ], requestedUrls);
+
+  const response = await originalFetch(`${baseUrl}/api/market/discovery?scope=state&state=Karnataka&district=Bengaluru&limit=10`);
+  const result = await response.json() as {
+    source: string;
+    commodities: Array<{ commodity: string }>;
+    discovery: { complete: boolean; pagesFetched: number; strategy: string };
+  };
+
+  assert.equal(response.status, 200);
+  assert.equal(result.source, 'government');
+  assert.deepEqual(new Set(result.commodities.map((item) => item.commodity)), new Set(['Tomato', 'Onion']));
+  assert.equal(result.discovery.complete, false);
+  assert.equal(result.discovery.pagesFetched, 1);
+  assert.equal(result.discovery.strategy, 'recent_date_sorted_page');
+  assert.equal(requestedUrls.length, 1);
+  assert.ok(requestedUrls.every((url) => new URL(url).searchParams.get('filters[District]') === null));
+  assert.ok(requestedUrls.every((url) => new URL(url).searchParams.get('filters[State]') === 'Karnataka'));
+  assert.ok(requestedUrls.every((url) => new URL(url).searchParams.get('offset') === '0'));
+});
+
+test('paginates sampled commodity records and sorts compatible source units', async () => {
+  const requestedUrls: string[] = [];
+  env.marketDataProvider = 'government';
+  env.government.apiKey = 'test-market-key';
+  env.government.discoveryPageSize = 2;
+  mockGovernmentApi([
+    governmentResponse([
+      governmentRecord({ Unit: 'kg', Market: 'Mysuru APMC', Modal_Price: '100' }),
+      governmentRecord({ Unit: 'kg', Market: 'Kolar APMC', Modal_Price: '150' }),
+    ], 3),
+  ], requestedUrls);
+
+  const response = await originalFetch(`${baseUrl}/api/market/records?scope=state&state=Karnataka&districtHint=Bengaluru&commodity=Tomato&sort=highest&limit=1`);
+  const result = await response.json() as {
+    records: Array<{ market: string; sourceUnit: string; sourcePrice: number }>;
+    pagination: { total: number; hasMore: boolean };
+    discovery: { complete: boolean };
+  };
+
+  assert.equal(response.status, 200);
+  assert.equal(result.records.length, 1);
+  assert.equal(result.records[0].market, 'Kolar APMC');
+  assert.equal(result.records[0].sourceUnit, 'kg');
+  assert.equal(result.records[0].sourcePrice, 150);
+  assert.equal(result.pagination.total, 2);
+  assert.equal(result.pagination.hasMore, true);
+  assert.equal(result.discovery.complete, false);
+  assert.equal(requestedUrls.length, 1);
+  assert.ok(requestedUrls.every((url) => new URL(url).searchParams.get('filters[Commodity]') === 'Tomato'));
+  assert.ok(requestedUrls.every((url) => new URL(url).searchParams.get('filters[District]') === null));
 });

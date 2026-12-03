@@ -13,6 +13,33 @@ if (!Number.isInteger(port) || port < 1 || port > 65535) {
 
 export type MarketDataProviderName = 'mock' | 'government';
 
+function parseCorsAllowedOrigins(value: string | undefined): string[] {
+  const origins = (value ?? '').split(',').map((origin) => origin.trim()).filter(Boolean);
+  return [...new Set(origins.map((origin) => {
+    let parsed: URL;
+    try {
+      parsed = new URL(origin);
+    } catch {
+      throw new Error('CORS_ALLOWED_ORIGINS must contain valid HTTP(S) origins');
+    }
+    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:')
+      || parsed.username
+      || parsed.password
+      || parsed.pathname !== '/'
+      || parsed.search
+      || parsed.hash) {
+      throw new Error('CORS_ALLOWED_ORIGINS must contain origins only, without credentials, paths, query strings, or fragments');
+    }
+    return parsed.origin;
+  }))];
+}
+
+const configuredCorsOrigins = parseCorsAllowedOrigins(process.env.CORS_ALLOWED_ORIGINS);
+const localCorsOrigins = ['http://localhost:8081', 'http://127.0.0.1:8081'];
+const corsAllowedOrigins = process.env.NODE_ENV === 'production'
+  ? configuredCorsOrigins
+  : [...new Set([...localCorsOrigins, ...configuredCorsOrigins])];
+
 const marketDataProvider = process.env.MARKET_DATA_PROVIDER ?? 'mock';
 const marketDataFallbackEnabled = process.env.MARKET_DATA_FALLBACK_ENABLED !== 'false';
 
@@ -38,6 +65,9 @@ export const env = {
       return [[entry.slice(0, separator), { id: userId, role }] as const];
     })),
   },
+  cors: {
+    allowedOrigins: corsAllowedOrigins,
+  },
   marketDataProvider: marketDataProvider as MarketDataProviderName,
   marketDataFallbackEnabled,
   government: {
@@ -50,6 +80,7 @@ export const env = {
     limit: Number(process.env.GOVERNMENT_API_LIMIT ?? 100),
     timeoutMs: Number(process.env.GOVERNMENT_API_TIMEOUT_MS ?? 20000),
     freshnessDays: Number(process.env.GOVERNMENT_MARKET_FRESHNESS_DAYS ?? 7),
+    discoveryPageSize: Number(process.env.GOVERNMENT_MARKET_DISCOVERY_PAGE_SIZE ?? 1000),
   },
 };
 
@@ -67,6 +98,10 @@ if (!Number.isInteger(env.government.freshnessDays) || env.government.freshnessD
 
 if (!Number.isInteger(env.government.timeoutMs) || env.government.timeoutMs < 1000 || env.government.timeoutMs > 120000) {
   throw new Error('GOVERNMENT_API_TIMEOUT_MS must be an integer between 1000 and 120000');
+}
+
+if (!Number.isInteger(env.government.discoveryPageSize) || env.government.discoveryPageSize < 1 || env.government.discoveryPageSize > 1000) {
+  throw new Error('GOVERNMENT_MARKET_DISCOVERY_PAGE_SIZE must be an integer between 1 and 1000');
 }
 
 export type ScanAiProviderName = 'gemini' | 'mock';

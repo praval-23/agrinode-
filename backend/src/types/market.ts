@@ -4,6 +4,7 @@ export type MarketQuery = { latitude?: number; longitude?: number; city?: string
 
 export type MarketPrice = {
   id: string;
+  observationKey?: string;
   name: string;
   category: string;
   commodity: string;

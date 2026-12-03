@@ -27,6 +27,13 @@ function diagnosticBody(body: string): string {
     .slice(0, 200);
 }
 
+function responseItemCount(data: unknown): number | undefined {
+  if (!data || typeof data !== 'object') return undefined;
+  if ('records' in data && Array.isArray(data.records)) return data.records.length;
+  if ('commodities' in data && Array.isArray(data.commodities)) return data.commodities.length;
+  return undefined;
+}
+
 async function readJsonResponse<T>(response: Response, requestUrl: string, method: string): Promise<T> {
   const body = await response.text();
   const contentType = response.headers.get('content-type') ?? '';
@@ -91,7 +98,7 @@ export async function getApiResponse<T>(
     const source = response.headers.get('X-Market-Data-Source');
     const fallback = response.headers.get('X-Market-Data-Fallback') === 'true';
     const data = await readJsonResponse<T>(response, requestUrl, 'GET');
-    if (__DEV__) console.info('[market] response source', source ?? 'unknown', 'record count', data && typeof data === 'object' && 'records' in data && Array.isArray((data as { records?: unknown }).records) ? (data as { records: unknown[] }).records.length : 'invalid');
+    if (__DEV__) console.info('[market] response source', source ?? 'unknown', 'record count', responseItemCount(data) ?? 'not applicable');
     return { data, source, fallback };
   } catch (error) {
     const message = controller.signal.aborted

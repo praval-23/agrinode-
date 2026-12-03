@@ -1,4 +1,6 @@
 import express from 'express';
+import cors, { type CorsOptions } from 'cors';
+import { env } from './config/env';
 import commerceRouter from './routes/commerce';
 import healthRouter from './routes/health';
 import marketRouter from './routes/market';
@@ -6,6 +8,22 @@ import ondcRouter from './routes/ondc';
 import scanRouter from './routes/scan';
 
 export const app = express();
+
+const corsOptions: CorsOptions = {
+  origin(origin, callback) {
+    callback(null, origin ? env.cors.allowedOrigins.includes(origin) : false);
+  },
+  methods: ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'],
+  exposedHeaders: [
+    'X-Market-Data-Source',
+    'X-Market-Data-Fallback',
+    'X-Market-Data-Location-Scope',
+    'X-Market-Data-Error-Class',
+  ],
+  optionsSuccessStatus: 204,
+};
+
+app.use(cors(corsOptions));
 
 // Camera captures arrive as base64 JSON bodies; give the scan route a larger limit.
 // Must run BEFORE the global json parser (body-parser skips once the body is parsed).

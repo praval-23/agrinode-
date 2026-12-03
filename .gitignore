@@ -42,3 +42,21 @@ example
 # generated native folders
 /ios
 /android
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+!.env.sample
+
+# Local project archives
+/AgriNode-Phase-3OC-Review.zip
+
+# Database backups
+*.dump
+*.bak
+*.backup
+
+# Runtime logs
+*.log
+logs/

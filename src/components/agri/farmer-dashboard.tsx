@@ -1,12 +1,13 @@
 import { FEATURES } from "@/config/features";
 import { farmer, orders } from "@/data/mockData";
 import { useMarketPrices } from "@/hooks/use-market-prices";
+import { useMarketWatchlist, normalizeWatchlistCommodity } from "@/hooks/use-market-watchlist";
 import { useI18n } from "@/i18n";
 import { formatINR, formatKgPrice } from "@/services/pricingService";
 import { colors } from "@/theme/colors";
 import type { MarketPrice } from "@/types/market";
 import { router } from "expo-router";
-import { type ReactNode } from "react";
+import { useMemo, type ReactNode } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { AppIcon, BottomNavigation, Card, CropVisual, StatusBadge } from "./ui";
 import { LocationSelector } from "./location-selector";
@@ -176,6 +177,9 @@ function Sparkline({
   trend: number[];
   positive: boolean;
 }) {
+  if (trend.length < 2) {
+    return <Text style={s.marketName}>Trend unavailable</Text>;
+  }
   const chartData = trend.length ? trend : [0];
   const width = 118;
   const height = 27;
@@ -253,17 +257,11 @@ function WatchCard({ item }: { item: MarketPrice }) {
             },
           ]}
         >
-          <AppIcon
+          {item.changePercent !== null ? <AppIcon
             name={positive ? arrowUp : arrowDown}
             size={12}
-            color={
-              item.changePercent === null
-                ? colors.muted
-                : positive
-                  ? colors.greenBright
-                  : colors.red
-            }
-          />
+            color={positive ? colors.greenBright : colors.red}
+          /> : null}
           <Text
             style={[
               s.change,
@@ -277,7 +275,7 @@ function WatchCard({ item }: { item: MarketPrice }) {
               },
             ]}
           >
-            {formatChange(item.changePercent)}%
+            {item.changePercent === null ? "Unavailable" : `${formatChange(item.changePercent)}%`}
           </Text>
         </View>
       </View>
@@ -326,15 +324,28 @@ function Summary({
 }
 
 export function FarmerDashboard() {
-  const { prices: commodities, source, error, isFallback, loading } = useMarketPrices();
+  const { prices: commodities, source, error, isFallback, loading, discovery } = useMarketPrices();
+  const watchlist = useMarketWatchlist();
   const { t } = useI18n();
+  const featuredCommodities = useMemo(() => {
+    const favourites = new Set(watchlist.commodities.map(normalizeWatchlistCommodity));
+    return [...commodities]
+      .sort((left, right) =>
+        Number(favourites.has(normalizeWatchlistCommodity(right.commodity)))
+        - Number(favourites.has(normalizeWatchlistCommodity(left.commodity))))
+      .slice(0, 12);
+  }, [commodities, watchlist.commodities]);
   const marketStatus = loading
     ? "Loading market prices..."
     : isFallback
       ? `Demo fallback prices · ${error ?? "backend unavailable"}`
       : source === "government"
-        ? "Government market prices"
-        : "Demo market prices";
+        ? discovery?.complete
+          ? "Government market prices · complete discovery"
+          : "Government market prices · partial discovery"
+        : source === "unavailable"
+          ? error ?? "Government market data unavailable"
+          : "Demo market prices";
   return (
     <View style={s.root}>
       <ScrollView
@@ -444,9 +455,12 @@ export function FarmerDashboard() {
               showsHorizontalScrollIndicator={false}
               contentContainerStyle={s.watchList}
             >
-              {commodities.map((item) => (
+              {featuredCommodities.map((item) => (
                 <WatchCard key={item.id} item={item} />
               ))}
+              {!loading && featuredCommodities.length === 0 ? (
+                <Text style={s.sectionSub}>{error ?? "No government market records are available."}</Text>
+              ) : null}
             </ScrollView>
           </>
         )}
@@ -551,7 +565,15 @@ export function FarmerDashboard() {
         <Text style={s.sectionTitle}>Today's highlights</Text>
         <Card style={s.highlights}>
           {[
-            ["Market prices up", "Most crops are up 5–10%", icons.Market],
+            [
+              "Market data",
+              loading
+                ? "Loading government records"
+                : source === "government" && commodities.length > 0
+                  ? "Government-reported prices available"
+                  : "No verified government prices available",
+              icons.Market,
+            ],
             [
               "Vehicle assigned",
               "TN 38 AB 1234 is ready for pickup",

@@ -1,2 +1,2 @@
-import { FarmerMarket } from '@/components/agri/farmer-market';
-export default FarmerMarket;
+import { MarketDiscovery } from '@/components/agri/market-discovery';
+export default MarketDiscovery;
